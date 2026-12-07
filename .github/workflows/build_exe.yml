@@ -25,6 +25,8 @@ jobs:
           pip install -r requirements_client.txt
 
       - name: Build native protected EXE with Nuitka
+        env:
+          PYTHONUTF8: "1"
         run: |
           python build_protected.py --mode nuitka
 

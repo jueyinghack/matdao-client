@@ -48,7 +48,7 @@ def build_nuitka():
         cmd.append("--windows-console-mode=disable")
     cmd.append("matdao_gui.py")
     run(cmd)
-    print(f"\n[完成] 云端防逆向薄客户端已输出至: {out_dir}")
+    print(f"\n[DONE] Native protected client built at: {out_dir}")
 
 
 def build_pyarmor():
@@ -70,7 +70,7 @@ def build_pyarmor():
     ]
     run(cmd, cwd=stage)
     shutil.rmtree(stage, ignore_errors=True)
-    print(f"\n[完成] PyArmor 加密薄客户端已输出至: {dist_dir}")
+    print(f"\n[DONE] PyArmor protected client built at: {dist_dir}")
 
 
 def main():
