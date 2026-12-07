@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+dist_nuitka/
+dist_pyarmor/
+*.build/
+*.dist/
+*.onefile-build/
+gui_config.json
+cloud_key.dat
+license.dat
+play_live.log
+*.csv
