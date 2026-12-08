@@ -10,8 +10,10 @@ import asyncio
 import base64
 import hashlib
 import http.client
+import inspect
 import json
 import os
+import ssl
 import sys
 import urllib.parse
 import urllib.request
@@ -19,6 +21,11 @@ import uuid
 
 import websockets
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+try:
+    import certifi
+except Exception:
+    certifi = None
 
 import license_mgr as LM
 
@@ -261,12 +268,30 @@ class GameProtoClient:
         return m.SerializeToString(), self.mid
 
     async def connect(self):
-        return await websockets.connect(
-            self.ws_url,
-            extra_headers={"Origin": self.origin},
-            open_timeout=15,
-            ping_interval=None,
-        )
+        ssl_ctx = None
+        if self.ws_url.startswith("wss://"):
+            cafile = certifi.where() if certifi is not None else None
+            ssl_ctx = ssl.create_default_context(cafile=cafile)
+
+        kwargs = {
+            "open_timeout": 15,
+            "ping_interval": None,
+            "origin": self.origin,
+        }
+        if ssl_ctx is not None:
+            kwargs["ssl"] = ssl_ctx
+
+        sig = inspect.signature(websockets.connect)
+        if "additional_headers" in sig.parameters:
+            kwargs["additional_headers"] = {
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Safari/537.36"
+            }
+        elif "extra_headers" in sig.parameters:
+            kwargs["extra_headers"] = {
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Safari/537.36"
+            }
+
+        return await websockets.connect(self.ws_url, **kwargs)
 
     async def call(self, ws, cmd: int, payload: bytes = b""):
         raw, mid = self.frame(cmd, payload)
