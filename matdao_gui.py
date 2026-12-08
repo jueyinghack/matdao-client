@@ -1289,6 +1289,10 @@ class MainWindow(QMainWindow):
         jwt_row.addWidget(self.btn_eye)
         fl.addLayout(jwt_row)
 
+        self.lbl_jwt_info = QLabel("")
+        self.lbl_jwt_info.setObjectName("MutedSmall")
+        fl.addWidget(self.lbl_jwt_info)
+
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("background-color: #F1F5F9; max-height: 1px; border: none;")
@@ -1724,10 +1728,21 @@ class MainWindow(QMainWindow):
         if sender is self.sms_worker:
             self.sms_worker = None
 
+    def _clean_jwt(self, raw: str) -> str:
+        tok = (raw or "").strip().strip('"').strip("'")
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        return "".join(tok.split())
+
     def _on_jwt_changed(self, text):
-        tok = text.strip()
+        tok = self._clean_jwt(text)
+        if not tok:
+            self.lbl_jwt_info.setText("")
+            return
         parts = tok.split(".")
         if len(parts) != 3:
+            self.lbl_jwt_info.setStyleSheet("color: #DC2626; font-size: 12px;")
+            self.lbl_jwt_info.setText("Token 格式不完整（应为 3 段 eyJ...）")
             return
         try:
             pad = "=" * (-len(parts[1]) % 4)
@@ -1735,18 +1750,28 @@ class MainWindow(QMainWindow):
             phone = str(payload.get("preferred_username", "")).strip()
             if phone and phone.isdigit():
                 self.ed_user.setText(phone)
+            exp = int(payload.get("exp", 0))
+            exp_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)) if exp else "未知"
+            if exp and time.time() > exp:
+                self.lbl_jwt_info.setStyleSheet("color: #DC2626; font-size: 12px; font-weight: 600;")
+                self.lbl_jwt_info.setText(f"该 Token 已于 {exp_str} 过期，请重新获取")
+            else:
+                self.lbl_jwt_info.setStyleSheet("color: #059669; font-size: 12px; font-weight: 600;")
+                self.lbl_jwt_info.setText(f"✓ Token 格式有效 · 账号 {phone or '—'} · 有效期至 {exp_str}")
         except Exception:
-            pass
+            self.lbl_jwt_info.setStyleSheet("color: #DC2626; font-size: 12px;")
+            self.lbl_jwt_info.setText("Token 解析失败，请检查是否复制完整")
 
     def _on_save_settings(self):
         self.cfg.update({
-            "jwt": self.ed_jwt.text().strip(),
+            "jwt": self._clean_jwt(self.ed_jwt.text()),
             "username": self.ed_user.text().strip(),
             "use_sl": self.chk_sl.isChecked(),
             "stop_loss": self.sp_sl.value(),
             "use_tp": self.chk_tp.isChecked(),
             "take_profit": self.sp_tp.value(),
         })
+        self.ed_jwt.setText(self.cfg["jwt"])
         self._save_config()
         self._refresh_account_sub()
         self._append_log("已保存账号与风控配置")
@@ -1757,6 +1782,20 @@ class MainWindow(QMainWindow):
         self.txt_log.append(f"<span style='color:#A1A1AA'>{ts}</span>  {msg}")
 
     def _on_start(self):
+        # 始终优先同步输入框最新值，防止粘贴后忘记点“保存配置”
+        cur_jwt = self._clean_jwt(self.ed_jwt.text())
+        cur_user = self.ed_user.text().strip()
+        if cur_jwt:
+            self.cfg["jwt"] = cur_jwt
+            self.ed_jwt.setText(cur_jwt)
+        if cur_user:
+            self.cfg["username"] = cur_user
+        self.cfg["use_sl"] = self.chk_sl.isChecked()
+        self.cfg["stop_loss"] = self.sp_sl.value()
+        self.cfg["use_tp"] = self.chk_tp.isChecked()
+        self.cfg["take_profit"] = self.sp_tp.value()
+        self._refresh_account_sub()
+
         jwt = self.cfg.get("jwt", "").strip()
         user = self.cfg.get("username", "").strip()
         if not jwt or not user:
