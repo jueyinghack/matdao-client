@@ -20,6 +20,10 @@ import urllib.request
 import uuid
 
 import websockets
+try:
+    import websockets.asyncio.client  # noqa: F401 (确保 Nuitka 打包懒加载子模块)
+except Exception:
+    pass
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 try:

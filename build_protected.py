@@ -39,6 +39,8 @@ def build_nuitka():
         "--onefile",
         "--enable-plugin=pyqt6",
         "--assume-yes-for-downloads",
+        "--include-package=websockets",
+        "--include-package=certifi",
         "--nofollow-import-to=keygen,vec_hold,fast_hold,play_matdao,exact_hold",
         "--remove-output",
         f"--output-dir={out_dir}",
