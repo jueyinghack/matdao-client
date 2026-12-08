@@ -64,6 +64,7 @@ def get_app_dir():
 
 APP_DIR = get_app_dir()
 CONFIG_PATH = os.path.join(APP_DIR, "gui_config.json")
+DAILY_PATH = os.path.join(APP_DIR, "daily_stats.json")
 LOG_PATH = os.path.join(APP_DIR, "play_live.log")
 
 SYM = {"S": "♠", "H": "♥", "D": "♦", "C": "♣"}
@@ -813,6 +814,7 @@ class MainWindow(QMainWindow):
         self.hand_counts = {k: 0 for k in HAND_ORDER}
         self.total_ms_sum = 0.0
         self.start_balance = None
+        self.daily = self._load_daily_stats()
         self.cfg = {
             "jwt": "",
             "username": "",
@@ -978,14 +980,15 @@ class MainWindow(QMainWindow):
         hdr.addWidget(self.btn_clear)
         lay.addLayout(hdr)
 
-        # 4 张核心白卡
+        # 5 张核心白卡（含今日总盈利 / 今日总亏损）
         kpi = QHBoxLayout()
-        kpi.setSpacing(14)
+        kpi.setSpacing(12)
         self.card_bal = MetricCard("当前余额", "—", "起始余额 —")
-        self.card_pnl = MetricCard("净盈亏", "0", "累计投入 0")
-        self.card_rtp = MetricCard("实测返还率", "0.0%", "基础 0 · 奖池 0")
+        self.card_pnl = MetricCard("本次净盈亏", "0", "投入 0 · RTP 0.0%")
+        self.card_day_win = MetricCard("今日总盈利", "+0", "今日共 0 手")
+        self.card_day_loss = MetricCard("今日总亏损", "-0", "今日净盈亏 0")
         self.card_prog = MetricCard("执行进度", "0 / 0", "等待启动")
-        for c in (self.card_bal, self.card_pnl, self.card_rtp, self.card_prog):
+        for c in (self.card_bal, self.card_pnl, self.card_day_win, self.card_day_loss, self.card_prog):
             kpi.addWidget(c)
         lay.addLayout(kpi)
 
@@ -1653,6 +1656,40 @@ class MainWindow(QMainWindow):
         self.lbl_status.style().unpolish(self.lbl_status)
         self.lbl_status.style().polish(self.lbl_status)
 
+    def _load_daily_stats(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        default = {"date": today, "hands": 0, "profit": 0.0, "loss": 0.0}
+        if os.path.exists(DAILY_PATH):
+            try:
+                d = json.load(open(DAILY_PATH, encoding="utf-8"))
+                if d.get("date") == today:
+                    return {
+                        "date": today,
+                        "hands": int(d.get("hands", 0)),
+                        "profit": float(d.get("profit", 0.0)),
+                        "loss": float(d.get("loss", 0.0)),
+                    }
+            except Exception:
+                pass
+        return default
+
+    def _save_daily_stats(self):
+        try:
+            with open(DAILY_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.daily, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _refresh_daily_cards(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.daily.get("date") != today:
+            self.daily = {"date": today, "hands": 0, "profit": 0.0, "loss": 0.0}
+        p = self.daily["profit"]
+        l = self.daily["loss"]
+        net = p - l
+        self.card_day_win.set_data(f"+{p:.0f}", f"今日共 {self.daily['hands']} 手", color="#059669")
+        self.card_day_loss.set_data(f"-{l:.0f}", f"今日净 {net:+.0f}", color="#DC2626")
+
     def _load_config(self):
         if os.path.exists(CONFIG_PATH):
             try:
@@ -1671,6 +1708,7 @@ class MainWindow(QMainWindow):
         self.sp_tp.setEnabled(self.chk_tp.isChecked())
         self._refresh_license_ui()
         self._refresh_account_sub()
+        self._refresh_daily_cards()
 
     def _refresh_license_ui(self):
         exp_lbl = self.license_info.get("exp_label", "未激活")
@@ -1886,9 +1924,9 @@ class MainWindow(QMainWindow):
         self.lbl_hand_badge.style().polish(self.lbl_hand_badge)
         self.equity_chart.reset(None)
         self.card_bal.set_data("—", "起始余额 —")
-        self.card_pnl.set_data("0", "累计投入 0")
-        self.card_rtp.set_data("0.0%", "基础 0 · 奖池 0")
+        self.card_pnl.set_data("0", "投入 0 · RTP 0.0%")
         self.card_prog.set_data("0 / 0", "等待启动")
+        self._refresh_daily_cards()
         self.lbl_speed.setText("—")
         self.progress.setValue(0)
 
@@ -1938,13 +1976,26 @@ class MainWindow(QMainWindow):
         net = ret + jack - spent
         rtp = (ret + jack) / spent * 100 if spent else 0.0
 
+        # 累加今日总盈利 / 今日总亏损（按单手净盈亏统计，跨重启与隔天自动处理）
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.daily.get("date") != today:
+            self.daily = {"date": today, "hands": 0, "profit": 0.0, "loss": 0.0}
+        hand_bet = float(self.sp_bet.value())
+        hand_delta = (d["base_reward"] + d["jackpot"]) - hand_bet
+        self.daily["hands"] += 1
+        if hand_delta > 0:
+            self.daily["profit"] += hand_delta
+        elif hand_delta < 0:
+            self.daily["loss"] += abs(hand_delta)
+        self._save_daily_stats()
+
         self.card_bal.set_data(f"{d['balance']:.0f}", f"起始余额 {self.start_balance:.0f}" if self.start_balance is not None else "")
-        self.card_pnl.set_data(f"{net:+.0f}", f"累计投入 {spent:.0f}", color="#059669" if net >= 0 else "#DC2626")
-        self.card_rtp.set_data(
-            f"{rtp:.1f}%",
-            f"基础 {ret:.0f} · 奖池 {jack:.0f}",
-            color="#059669" if rtp >= 100 else ("#B45309" if rtp >= 70 else "#DC2626"),
+        self.card_pnl.set_data(
+            f"{net:+.0f}",
+            f"投入 {spent:.0f} · RTP {rtp:.1f}%",
+            color="#059669" if net >= 0 else "#DC2626",
         )
+        self._refresh_daily_cards()
         self.card_prog.set_data(f"{d['index']} / {self.sp_hands.value()}", f"完成 {d['index'] / self.sp_hands.value() * 100:.0f}%")
         self.lbl_speed.setText(f"均值 {self.total_ms_sum / n:.0f} ms/手 · 决策 {d['calc_ms']:.0f} ms")
         self.progress.setValue(d["index"])
