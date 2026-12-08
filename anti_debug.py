@@ -97,20 +97,25 @@ def _check_suspicious_processes() -> str | None:
     return None
 
 
-def check_runtime_security(force: bool = False) -> tuple[bool, str]:
+def check_runtime_security(force: bool = False, fast: bool = False) -> tuple[bool, str]:
     """
     执行运行时安全检查。
-    返回: (ok, reason)
+    fast=True 时跳过耗时的外部 tasklist 进程扫描，避免阻塞 asyncio 心跳。
     """
     if not force and not is_protected_runtime():
         return True, "dev-mode"
 
-    for fn in (
+    checks = (
+        _check_python_tracer,
+        _check_env_injection,
+        _check_windows_debugger,
+    ) if fast else (
         _check_python_tracer,
         _check_env_injection,
         _check_windows_debugger,
         _check_suspicious_processes,
-    ):
+    )
+    for fn in checks:
         reason = fn()
         if reason:
             return False, reason

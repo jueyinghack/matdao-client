@@ -93,13 +93,14 @@ class CloudSession:
         self.proto_cfg = {}
         self.pool = None
 
-    def _post_json(self, path: str, payload: dict, timeout: float = 10.0) -> dict:
+    def _post_json(self, path: str, payload: dict, timeout: float = 5.0, retries: int = 3) -> dict:
         body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Connection": "keep-alive",
         }
-        for attempt in range(2):
+        last_err = ""
+        for attempt in range(retries):
             try:
                 if self._conn is None:
                     if self._scheme == "https":
@@ -112,15 +113,14 @@ class CloudSession:
                 if resp.status >= 400:
                     try:
                         err = json.loads(raw)
-                        return {"ok": False, "msg": err.get("detail") or err.get("msg") or f"HTTP {resp.status}"}
+                        return {"ok": False, "code": "HTTP_ERR", "msg": err.get("detail") or err.get("msg") or f"HTTP {resp.status}"}
                     except Exception:
-                        return {"ok": False, "msg": f"服务器返回 HTTP {resp.status}"}
+                        return {"ok": False, "code": "HTTP_ERR", "msg": f"服务器返回 HTTP {resp.status}"}
                 return json.loads(raw)
             except Exception as e:
+                last_err = str(e)
                 self._reset_conn()
-                if attempt == 1:
-                    return {"ok": False, "msg": f"无法连接授权服务器 ({self._host}:{self._port}): {e}"}
-        return {"ok": False, "msg": "请求失败"}
+        return {"ok": False, "code": "NET_ERR", "msg": f"网络超时/连接失败 ({self._host}:{self._port}): {last_err}"}
 
     def _reset_conn(self):
         if self._conn is not None:
@@ -153,7 +153,7 @@ class CloudSession:
         return True, res.get("msg", "激活成功")
 
     def decide(self, hand: list[tuple[int, str]]) -> tuple[tuple[int, ...], float]:
-        """向云端请求最优留牌"""
+        """向云端请求最优留牌（网络抖动自动重试，仅授权失效抛 PermissionError）"""
         res = self._post_json(
             "/api/decide",
             {
@@ -161,10 +161,14 @@ class CloudSession:
                 "hwid": self.hwid,
                 "hand": [[int(f), str(s)] for f, s in hand],
             },
-            timeout=10.0,
+            timeout=5.0,
+            retries=3,
         )
         if not res.get("ok"):
-            raise PermissionError(res.get("msg", "云端决策鉴权失败"))
+            code = res.get("code", "")
+            if code in ("SESSION_EXPIRED", "REVOKED", "HWID_MISMATCH", "EXPIRED"):
+                raise PermissionError(res.get("msg", "云端决策鉴权失败"))
+            raise ConnectionError(res.get("msg", "云端决策请求超时"))
         return tuple(int(i) for i in res["keep"]), float(res.get("ev", 0.0))
 
 
@@ -297,11 +301,11 @@ class GameProtoClient:
 
         return await websockets.connect(self.ws_url, **kwargs)
 
-    async def call(self, ws, cmd: int, payload: bytes = b""):
+    async def call(self, ws, cmd: int, payload: bytes = b"", timeout: float = 8.0):
         raw, mid = self.frame(cmd, payload)
         await ws.send(raw)
         while True:
-            r = await asyncio.wait_for(ws.recv(), timeout=20)
+            r = await asyncio.wait_for(ws.recv(), timeout=timeout)
             ext = self.Ext()
             ext.ParseFromString(bytes(r))
             if ext.cmd_merge == cmd or ext.msg_id == mid:

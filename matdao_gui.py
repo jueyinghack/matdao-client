@@ -239,7 +239,7 @@ class BotWorker(QThread):
 
             for i in range(1, self.hands + 1):
                 if i % 20 == 0:
-                    ok_sec, sec_msg = AD.check_runtime_security()
+                    ok_sec, sec_msg = AD.check_runtime_security(fast=True)
                     if not ok_sec:
                         stop_reason = f"安全校验中断: {sec_msg}"
                         self.log_sig.emit(stop_reason)
@@ -289,7 +289,7 @@ class BotWorker(QThread):
                 R.ParseFromString(cr.data)
                 hand = [(cd.face, cd.suit) for cd in R.cards]
 
-                # 核心决策完全在云端服务器执行
+                # 核心决策完全在云端服务器执行（网络抖动自动重试，不轻易中断）
                 t_calc0 = time.time()
                 try:
                     keep, ev = await asyncio.to_thread(self.cloud.decide, hand)
@@ -298,6 +298,15 @@ class BotWorker(QThread):
                     self.status_sig.emit("授权失效", "error")
                     self.log_sig.emit(stop_reason)
                     break
+                except Exception as ne:
+                    self.log_sig.emit(f"第 {i} 手云端超时，正在重试一次: {ne}")
+                    try:
+                        keep, ev = await asyncio.to_thread(self.cloud.decide, hand)
+                    except Exception as ne2:
+                        stop_reason = f"云端网络异常：{ne2}"
+                        self.status_sig.emit("网络异常", "error")
+                        self.log_sig.emit(stop_reason)
+                        break
                 calc_ms = (time.time() - t_calc0) * 1000
 
                 HR = c.M("common.HoldDrawRequest")()
@@ -305,9 +314,16 @@ class BotWorker(QThread):
                     cd = HR.locked_cards.add()
                     cd.face = hand[k][0]
                     cd.suit = hand[k][1]
-                _, cr = await c.call(ws, cmds["holddraw"], HR.SerializeToString())
-                if not cr.ok:
-                    stop_reason = f"第 {i} 手换牌失败 ({cr.err_code}): {cr.err_msg}"
+                cr = None
+                for attempt in range(3):
+                    try:
+                        _, cr = await c.call(ws, cmds["holddraw"], HR.SerializeToString())
+                        break
+                    except Exception:
+                        self.log_sig.emit(f"第 {i} 手换牌断线，正在第 {attempt + 1} 次重连...")
+                        await connect_and_login()
+                if cr is None or not cr.ok:
+                    stop_reason = f"第 {i} 手换牌失败" + (f" ({cr.err_code}): {cr.err_msg}" if cr else "（重连失败）")
                     self.log_sig.emit(stop_reason)
                     break
 
@@ -320,9 +336,16 @@ class BotWorker(QThread):
                 balance_str = D.balance
 
                 if br > 0:
-                    await c.call(
-                        ws, cmds["collect"], c.M("common.ChallengeCollectRequest")().SerializeToString()
-                    )
+                    try:
+                        await c.call(
+                            ws, cmds["collect"], c.M("common.ChallengeCollectRequest")().SerializeToString()
+                        )
+                    except Exception:
+                        self.log_sig.emit(f"第 {i} 手收分断线，重连补收...")
+                        await connect_and_login()
+                        await c.call(
+                            ws, cmds["collect"], c.M("common.ChallengeCollectRequest")().SerializeToString()
+                        )
 
                 total_ms = (time.time() - t_hand) * 1000
                 spent += self.bet
