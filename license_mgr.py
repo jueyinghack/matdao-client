@@ -36,9 +36,15 @@ ONLINE_VERIFY_URL = ""
 
 
 def _get_app_dir() -> str:
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "MatDaoPro")
+    elif getattr(sys, "frozen", False) or "__compiled__" in globals():
+        d = os.path.join(os.path.expanduser("~"), ".matdao_pro")
+    else:
+        d = os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 LICENSE_FILE = os.path.join(_get_app_dir(), "license.dat")

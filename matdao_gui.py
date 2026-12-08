@@ -57,9 +57,16 @@ import license_mgr as LM
 
 
 def get_app_dir():
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
+    """使用永久用户数据目录，避免 Nuitka onefile 临时目录退出即删导致丢失配置/卡密/今日统计"""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "MatDaoPro")
+    elif getattr(sys, "frozen", False) or "__compiled__" in globals():
+        d = os.path.join(os.path.expanduser("~"), ".matdao_pro")
+    else:
+        d = os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 APP_DIR = get_app_dir()
