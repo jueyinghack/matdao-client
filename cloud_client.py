@@ -15,6 +15,7 @@ import json
 import os
 import ssl
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import uuid
@@ -91,7 +92,7 @@ class CloudSession:
         self._scheme = parsed.scheme
         self._host = parsed.hostname
         self._port = parsed.port or (443 if self._scheme == "https" else 80)
-        self._conn = None
+        self._local = threading.local()
 
         self.hwid = LM.get_hwid()
         self.card_key = ""
@@ -109,13 +110,15 @@ class CloudSession:
         last_err = ""
         for attempt in range(retries):
             try:
-                if self._conn is None:
+                conn = getattr(self._local, "conn", None)
+                if conn is None:
                     if self._scheme == "https":
-                        self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=timeout)
+                        conn = http.client.HTTPSConnection(self._host, self._port, timeout=timeout)
                     else:
-                        self._conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
-                self._conn.request("POST", path, body=body, headers=headers)
-                resp = self._conn.getresponse()
+                        conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+                    self._local.conn = conn
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
                 raw = resp.read().decode("utf-8", errors="ignore")
                 if resp.status >= 400:
                     try:
@@ -130,12 +133,13 @@ class CloudSession:
         return {"ok": False, "code": "NET_ERR", "msg": f"网络超时/连接失败 ({self._host}:{self._port}): {last_err}"}
 
     def _reset_conn(self):
-        if self._conn is not None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
+            self._local.conn = None
 
     def activate(self, card_key: str) -> tuple[bool, str]:
         key = (card_key or "").strip().upper()
@@ -202,9 +206,11 @@ def _find_jwt(obj) -> str:
     return ""
 
 
-def ibox_sms_login(phone: str, code: str) -> tuple[bool, str, str]:
+def ibox_sms_login(phone: str, code: str, device_id: str = "") -> tuple[bool, str, str]:
     """
     手机号 + 短信验证码登录 iBox（不发送短信，仅校验登录换取 JWT）
+    device_id 为空时回落到“本机 HWID 派生”的稳定值；非空则完全采用调用方给的字符串
+    （服务端只判非空，实测任意字符串均可，用于多账号隔离/风控画像控制）
     返回: (ok, message, jwt_token)
     """
     phone = (phone or "").strip()
@@ -212,7 +218,8 @@ def ibox_sms_login(phone: str, code: str) -> tuple[bool, str, str]:
     if not phone or not code:
         return False, "请输入手机号和短信验证码", ""
 
-    device_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ibox-{LM.get_hwid()}"))
+    device_id = (device_id or "").strip() or str(
+        uuid.uuid5(uuid.NAMESPACE_DNS, f"ibox-{LM.get_hwid()}"))
     payload = json.dumps({"phoneNumber": phone, "code": code}).encode("utf-8")
     req = urllib.request.Request(
         "https://sail-api.ibox.art/box-server/api/v1/login/verify",
