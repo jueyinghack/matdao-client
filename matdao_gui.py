@@ -1597,23 +1597,27 @@ class MainWindow(QMainWindow):
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
         """)
 
-    # ---------- 配置 & 今日统计持久化 ----------
+    # ---------- 配置 & 今日统计持久化（按账号独立统计） ----------
     def _load_daily_stats(self):
         today = datetime.now().strftime("%Y-%m-%d")
-        default = {"date": today, "hands": 0, "profit": 0.0, "loss": 0.0}
+        default = {"date": today, "by_acc": {}}
         if os.path.exists(DAILY_PATH):
             try:
                 d = json.load(open(DAILY_PATH, encoding="utf-8"))
-                if d.get("date") == today:
-                    return {
-                        "date": today,
-                        "hands": int(d.get("hands", 0)),
-                        "profit": float(d.get("profit", 0.0)),
-                        "loss": float(d.get("loss", 0.0)),
-                    }
+                if d.get("date") == today and isinstance(d.get("by_acc"), dict):
+                    return {"date": today, "by_acc": d["by_acc"]}
             except Exception:
                 pass
         return default
+
+    def _get_acc_daily(self, aid: str) -> dict:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.daily.get("date") != today:
+            self.daily = {"date": today, "by_acc": {}}
+        by_acc = self.daily.setdefault("by_acc", {})
+        if aid not in by_acc:
+            by_acc[aid] = {"hands": 0, "profit": 0.0, "loss": 0.0}
+        return by_acc[aid]
 
     def _save_daily_stats(self):
         try:
@@ -1696,11 +1700,16 @@ class MainWindow(QMainWindow):
     def _refresh_daily_cards(self):
         today = datetime.now().strftime("%Y-%m-%d")
         if self.daily.get("date") != today:
-            self.daily = {"date": today, "hands": 0, "profit": 0.0, "loss": 0.0}
-        p, l = self.daily["profit"], self.daily["loss"]
+            self.daily = {"date": today, "by_acc": {}}
+        if not self.current_acc_id:
+            self.card_day_win.set_data("+0", "今日共 0 手", color="#059669")
+            self.card_day_loss.set_data("-0", "今日净 0", color="#DC2626")
+            return
+        st = self._get_acc_daily(self.current_acc_id)
+        p, l, h = float(st["profit"]), float(st["loss"]), int(st["hands"])
         net = p - l
-        self.card_day_win.set_data(f"+{p:.0f}", f"今日共 {self.daily['hands']} 手", color="#059669")
-        self.card_day_loss.set_data(f"-{l:.0f}", f"今日净 {net:+.0f}", color="#DC2626")
+        self.card_day_win.set_data(f"+{p:.0f}", f"该号今日 {h} 手", color="#059669")
+        self.card_day_loss.set_data(f"-{l:.0f}", f"该号今日净 {net:+.0f}", color="#DC2626")
 
     def _refresh_account_combo(self):
         self.cmb_account.blockSignals(True)
@@ -1810,6 +1819,7 @@ class MainWindow(QMainWindow):
         self.lbl_status.style().polish(self.lbl_status)
 
     def _render_current_account_view(self):
+        self._refresh_daily_cards()
         acc = self.accounts.get(self.current_acc_id) if self.current_acc_id else None
         if acc is None:
             self._set_status_pill("未配置账号", "idle")
@@ -2205,18 +2215,17 @@ class MainWindow(QMainWindow):
         acc.hand_counts[ht] = acc.hand_counts.get(ht, 0) + 1
         acc.equity_points.append(d["balance"])
 
-        # 汇总今日全局盈利/亏损（所有账号合并累计）
-        today = datetime.now().strftime("%Y-%m-%d")
-        if self.daily.get("date") != today:
-            self.daily = {"date": today, "hands": 0, "profit": 0.0, "loss": 0.0}
+        # 按账号独立累加今日总盈利 / 今日总亏损
+        st = self._get_acc_daily(aid)
         hand_delta = (d["base_reward"] + d["jackpot"]) - float(d.get("bet", acc.bet))
-        self.daily["hands"] += 1
+        st["hands"] = int(st.get("hands", 0)) + 1
         if hand_delta > 0:
-            self.daily["profit"] += hand_delta
+            st["profit"] = float(st.get("profit", 0.0)) + hand_delta
         elif hand_delta < 0:
-            self.daily["loss"] += abs(hand_delta)
+            st["loss"] = float(st.get("loss", 0.0)) + abs(hand_delta)
         self._save_daily_stats()
-        self._refresh_daily_cards()
+        if aid == self.current_acc_id:
+            self._refresh_daily_cards()
 
         # 仅当在多账号页时每 5 手刷新一次账号表减少重绘开销
         if self.stack.currentIndex() == 2 and (len(acc.records) % 5 == 0 or len(acc.records) == 1):
