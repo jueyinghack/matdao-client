@@ -1119,9 +1119,16 @@ class MainWindow(QMainWindow):
         hdr.addLayout(t_col)
         hdr.addStretch()
 
+        self.btn_snipe_toggle = QPushButton("🎯 高奖池狙击: 关")
+        self.btn_snipe_toggle.setObjectName("BtnOutline")
+        self.btn_snipe_toggle.setCheckable(True)
+        self.btn_snipe_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_snipe_toggle.toggled.connect(self._on_snipe_quick_toggled)
+
         self.btn_clear = QPushButton("清空当前账号数据")
         self.btn_clear.setObjectName("BtnOutline")
         self.btn_clear.clicked.connect(self._on_clear_current)
+        hdr.addWidget(self.btn_snipe_toggle)
         hdr.addWidget(self.btn_clear)
         lay.addLayout(hdr)
 
@@ -1804,6 +1811,7 @@ class MainWindow(QMainWindow):
         self.sp_snipe_major.setValue(int(self.cfg.get("snipe_major", 1000000)))
         self.sp_snipe_grand.setEnabled(self.chk_snipe.isChecked())
         self.sp_snipe_major.setEnabled(self.chk_snipe.isChecked())
+        self._sync_snipe_toggle_btn(self.chk_snipe.isChecked())
 
         self._refresh_license_ui()
         self._refresh_account_combo()
@@ -2174,10 +2182,36 @@ class MainWindow(QMainWindow):
         self._refresh_accounts_table()
         self._render_current_account_view()
 
-    def _on_save_risk(self):
+    def _sync_snipe_toggle_btn(self, checked: bool):
+        self.btn_snipe_toggle.blockSignals(True)
+        self.btn_snipe_toggle.setChecked(checked)
+        self.btn_snipe_toggle.setText("🎯 高奖池狙击: 开" if checked else "🎯 高奖池狙击: 关")
+        self.btn_snipe_toggle.setObjectName("BtnPrimary" if checked else "BtnOutline")
+        self.btn_snipe_toggle.style().unpolish(self.btn_snipe_toggle)
+        self.btn_snipe_toggle.style().polish(self.btn_snipe_toggle)
+        self.btn_snipe_toggle.blockSignals(False)
+
+    def _on_snipe_quick_toggled(self, checked: bool):
+        self.chk_snipe.setChecked(checked)
+        self._sync_snipe_toggle_btn(checked)
         self._save_config()
+        for acc in self.accounts.values():
+            if acc.worker and acc.worker.isRunning():
+                acc.worker.snipe_enabled = checked
+                acc.worker.snipe_grand = self.sp_snipe_grand.value()
+                acc.worker.snipe_major = self.sp_snipe_major.value()
         self._render_current_account_view()
-        QMessageBox.information(self, "已保存", "全局止损/止盈设置已保存。")
+
+    def _on_save_risk(self):
+        self._sync_snipe_toggle_btn(self.chk_snipe.isChecked())
+        self._save_config()
+        for acc in self.accounts.values():
+            if acc.worker and acc.worker.isRunning():
+                acc.worker.snipe_enabled = self.chk_snipe.isChecked()
+                acc.worker.snipe_grand = self.sp_snipe_grand.value()
+                acc.worker.snipe_major = self.sp_snipe_major.value()
+        self._render_current_account_view()
+        QMessageBox.information(self, "已保存", "全局止损/止盈与狙击设置已保存。")
 
     def _on_change_license(self):
         dlg = ActivationDialog(self.cloud, self)
