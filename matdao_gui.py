@@ -17,7 +17,7 @@ import sys
 import time
 from datetime import datetime
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -200,6 +200,52 @@ class AccountState:
 # ============================================================================
 # 后台工作线程（支持多账号独立并发）
 # ============================================================================
+class JackpotProbeWorker(QThread):
+    """空闲时每分钟自动拉取一次奖池水位（不下注、零消耗）"""
+    done_sig = pyqtSignal(dict)
+
+    def __init__(self, cloud: CC.CloudSession, jwt: str, username: str):
+        super().__init__()
+        self.cloud = cloud
+        self.jwt = clean_jwt(jwt)
+        self.username = username.strip()
+
+    def run(self):
+        try:
+            jp = asyncio.run(self._probe())
+            if jp:
+                self.done_sig.emit(jp)
+        except Exception:
+            pass
+
+    async def _probe(self):
+        if not self.cloud or not self.cloud.pool or not self.jwt or not self.username:
+            return None
+        c = CC.GameProtoClient(self.cloud, self.jwt, 1, self.username)
+        ws = await c.connect()
+        try:
+            L = c.M("common.LoginMessage")()
+            L.jwt = self.jwt
+            L.game_id = 1
+            L.username = self.username
+            _, cr = await c.call(ws, c.cmds["login"], L.SerializeToString())
+            if not cr.ok:
+                return None
+            _, cr_gc = await c.call(ws, c.cmds["config"], c.M("common.GameConfigRequest")().SerializeToString())
+            if cr_gc.ok and cr_gc.data:
+                GC = c.M("common.GameConfigResponse")()
+                GC.ParseFromString(cr_gc.data)
+                jp = {j.type: float(j.amount or 0) for j in GC.jackpots}
+                await asyncio.to_thread(self.cloud.report_jackpots, jp)
+                return jp
+        finally:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        return None
+
+
 class BotWorker(QThread):
     log_sig = pyqtSignal(str, str)             # acc_id, msg
     status_sig = pyqtSignal(str, str, str)     # acc_id, text, state
@@ -327,6 +373,7 @@ class BotWorker(QThread):
             })
             self.log_sig.emit(self.acc_id, f"已连接账号 {self.username} (UID {LS.user_id})，起始余额 {LS.balance}")
             cur_jp = await fetch_jackpots()
+            last_jp_ts = time.time()
             if cur_jp:
                 self.log_sig.emit(
                     self.acc_id,
@@ -358,9 +405,10 @@ class BotWorker(QThread):
                     stop_reason = f"已手动停止（共 {i - 1} 手）"
                     break
 
-                # 奖池狙击状态机：每 25 手或在狙击模式下每 25 秒轮询一次 262151 奖池水位
-                if i > 1 and (i - 1) % 25 == 0:
+                # 奖池水位按 1 分钟（60秒）刷新一次；狙击休眠时同样每 60 秒轮询一次
+                if time.time() - last_jp_ts >= 60:
                     cur_jp = await fetch_jackpots() or cur_jp
+                    last_jp_ts = time.time()
 
                 if self.snipe_enabled:
                     last_wait_log = 0.0
@@ -384,7 +432,7 @@ class BotWorker(QThread):
                                 f"💤 等待高奖池: Grand {g_val:,.0f}/{self.snipe_grand:,} · Major {m_val:,.0f}/{self.snipe_major:,}",
                             )
                             last_wait_log = now_t
-                        for _ in range(50):
+                        for _ in range(120):
                             if self._stop_req:
                                 break
                             await asyncio.sleep(0.5)
@@ -392,9 +440,11 @@ class BotWorker(QThread):
                             break
                         try:
                             cur_jp = await fetch_jackpots() or cur_jp
+                            last_jp_ts = time.time()
                         except Exception:
                             await connect_and_login()
                             cur_jp = await fetch_jackpots() or cur_jp
+                            last_jp_ts = time.time()
                     if self._stop_req:
                         stop_reason = f"已手动停止（共 {i - 1} 手）"
                         break
@@ -948,6 +998,7 @@ class MainWindow(QMainWindow):
         self.license_info = cloud.info or {}
         self.daily = self._load_daily_stats()
         self.latest_jackpots = {}
+        self._jp_probe_worker = None
 
         self.accounts: dict[str, AccountState] = {}
         self.current_acc_id: str | None = None
@@ -969,6 +1020,13 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._apply_style()
         self._refresh_all_ui()
+
+        # 空闲状态下每 1 分钟自动刷新一次奖池水位
+        self._jp_timer = QTimer(self)
+        self._jp_timer.setInterval(60_000)
+        self._jp_timer.timeout.connect(self._poll_idle_jackpots)
+        self._jp_timer.start()
+        QTimer.singleShot(1200, self._poll_idle_jackpots)
 
     # ---------- UI 构建 ----------
     def _build_ui(self):
@@ -1974,6 +2032,61 @@ class MainWindow(QMainWindow):
         self.lbl_status.style().unpolish(self.lbl_status)
         self.lbl_status.style().polish(self.lbl_status)
 
+    def _refresh_overview_subtitle(self, acc: AccountState):
+        running_cnt = sum(1 for a in self.accounts.values() if a.worker and a.worker.isRunning())
+        sub_parts = [f"当前视角: {acc.display_name()}"]
+        if running_cnt > 0:
+            sub_parts.append(f"共 {running_cnt} 个账号正在运行")
+        if self.cfg.get("use_sl"):
+            sub_parts.append(f"止损≤{self.cfg['stop_loss']}")
+        if self.cfg.get("use_tp"):
+            sub_parts.append(f"止盈≥{self.cfg['take_profit']}")
+        if self.cfg.get("snipe_enabled"):
+            sub_parts.append(f"🎯 狙击(G≥{self.cfg['snipe_grand']//10000}万/M≥{self.cfg['snipe_major']//10000}万)")
+        if self.latest_jackpots:
+            g = self.latest_jackpots.get("Grand", 0)
+            m = self.latest_jackpots.get("Major", 0)
+            sub_parts.append(f"奖池 G:{g/10000:.1f}万 M:{m/10000:.1f}万")
+        self.lbl_acct_sub.setText("  ·  ".join(sub_parts))
+
+    def _poll_idle_jackpots(self):
+        if any(a.worker and a.worker.isRunning() for a in self.accounts.values()):
+            return
+        if self._jp_probe_worker is not None and self._jp_probe_worker.isRunning():
+            return
+        cand = None
+        if self.current_acc_id and self.current_acc_id in self.accounts:
+            a = self.accounts[self.current_acc_id]
+            ok, _, _, lbl = parse_jwt_meta(a.jwt)
+            if ok and "过期" not in lbl:
+                cand = a
+        if cand is None:
+            for a in self.accounts.values():
+                ok, _, _, lbl = parse_jwt_meta(a.jwt)
+                if ok and "过期" not in lbl:
+                    cand = a
+                    break
+        if cand is None:
+            return
+        pw = JackpotProbeWorker(self.cloud, cand.jwt, cand.username)
+        pw.done_sig.connect(self._on_idle_jackpot)
+        pw.finished.connect(self._on_jp_probe_cleanup)
+        self._jp_probe_worker = pw
+        pw.start()
+
+    def _on_idle_jackpot(self, jp: dict):
+        self.latest_jackpots = jp
+        acc = self.accounts.get(self.current_acc_id) if self.current_acc_id else None
+        if acc:
+            self._refresh_overview_subtitle(acc)
+
+    def _on_jp_probe_cleanup(self):
+        s = self.sender()
+        if s is not None:
+            s.deleteLater()
+        if s is self._jp_probe_worker:
+            self._jp_probe_worker = None
+
     def _render_current_account_view(self):
         self._refresh_daily_cards()
         acc = self.accounts.get(self.current_acc_id) if self.current_acc_id else None
@@ -2000,21 +2113,7 @@ class MainWindow(QMainWindow):
         self._set_side_buttons(running, paused)
         self._set_status_pill(acc.status_text, acc.status_state)
 
-        running_cnt = sum(1 for a in self.accounts.values() if a.worker and a.worker.isRunning())
-        sub_parts = [f"当前视角: {acc.display_name()}"]
-        if running_cnt > 0:
-            sub_parts.append(f"共 {running_cnt} 个账号正在运行")
-        if self.cfg.get("use_sl"):
-            sub_parts.append(f"止损≤{self.cfg['stop_loss']}")
-        if self.cfg.get("use_tp"):
-            sub_parts.append(f"止盈≥{self.cfg['take_profit']}")
-        if self.cfg.get("snipe_enabled"):
-            sub_parts.append(f"🎯 狙击(G≥{self.cfg['snipe_grand']//10000}万/M≥{self.cfg['snipe_major']//10000}万)")
-        if self.latest_jackpots:
-            g = self.latest_jackpots.get("Grand", 0)
-            m = self.latest_jackpots.get("Major", 0)
-            sub_parts.append(f"奖池 G:{g/10000:.1f}万 M:{m/10000:.1f}万")
-        self.lbl_acct_sub.setText("  ·  ".join(sub_parts))
+        self._refresh_overview_subtitle(acc)
 
         bal_s = f"{acc.balance:.0f}" if acc.balance is not None else "—"
         start_s = f"起始余额 {acc.start_balance:.0f}" if acc.start_balance is not None else "起始余额 —"
@@ -2420,8 +2519,9 @@ class MainWindow(QMainWindow):
 
     def _on_acc_jackpot(self, aid: str, jp: dict):
         self.latest_jackpots = jp
-        if aid == self.current_acc_id:
-            self._render_current_account_view()
+        acc = self.accounts.get(self.current_acc_id) if self.current_acc_id else None
+        if acc:
+            self._refresh_overview_subtitle(acc)
 
     def _on_acc_hand(self, aid: str, d: dict):
         acc = self.accounts.get(aid)
@@ -2520,6 +2620,8 @@ class MainWindow(QMainWindow):
                 if not acc.worker.wait(4000):
                     acc.worker.terminate()
                     acc.worker.wait(1000)
+        if self._jp_probe_worker and self._jp_probe_worker.isRunning():
+            self._jp_probe_worker.wait(2000)
         self._save_config()
         event.accept()
 
