@@ -182,6 +182,25 @@ class CloudSession:
             raise ConnectionError(res.get("msg", "云端决策请求超时"))
         return tuple(int(i) for i in res["keep"]), float(res.get("ev", 0.0))
 
+    def report_jackpots(self, jp: dict) -> None:
+        """上报最新奖池水位至云端监控"""
+        try:
+            self._post_json(
+                "/api/jackpot_report",
+                {
+                    "session_token": self.session_token,
+                    "hwid": self.hwid,
+                    "grand": float(jp.get("Grand", 0.0)),
+                    "major": float(jp.get("Major", 0.0)),
+                    "minor": float(jp.get("Minor", 0.0)),
+                    "mini": float(jp.get("Mini", 0.0)),
+                },
+                timeout=3.0,
+                retries=1,
+            )
+        except Exception:
+            pass
+
 
 def _find_jwt(obj) -> str:
     """递归从响应 JSON 中提取 JWT (eyJ...) 或 token 字段"""

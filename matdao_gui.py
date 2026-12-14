@@ -203,9 +203,23 @@ class BotWorker(QThread):
     status_sig = pyqtSignal(str, str, str)     # acc_id, text, state
     login_sig = pyqtSignal(str, dict)          # acc_id, info
     hand_sig = pyqtSignal(str, dict)           # acc_id, data
+    jackpot_sig = pyqtSignal(str, dict)        # acc_id, {"Grand":..., "Major":...}
     finished_sig = pyqtSignal(str, str)        # acc_id, reason
 
-    def __init__(self, acc_id: str, cloud: CC.CloudSession, jwt, username, hands, bet, stop_loss=None, take_profit=None):
+    def __init__(
+        self,
+        acc_id: str,
+        cloud: CC.CloudSession,
+        jwt,
+        username,
+        hands,
+        bet,
+        stop_loss=None,
+        take_profit=None,
+        snipe_enabled=False,
+        snipe_grand=4300000,
+        snipe_major=1000000,
+    ):
         super().__init__()
         self.acc_id = acc_id
         self.cloud = cloud
@@ -215,6 +229,9 @@ class BotWorker(QThread):
         self.bet = bet
         self.stop_loss = stop_loss
         self.take_profit = take_profit
+        self.snipe_enabled = snipe_enabled
+        self.snipe_grand = snipe_grand
+        self.snipe_major = snipe_major
         self._stop_req = False
         self._paused = False
 
@@ -285,6 +302,20 @@ class BotWorker(QThread):
             hb_task = asyncio.create_task(heartbeat(ws))
             return LS
 
+        async def fetch_jackpots():
+            try:
+                _, cr_gc = await c.call(ws, cmds["config"], c.M("common.GameConfigRequest")().SerializeToString())
+                if cr_gc.ok and cr_gc.data:
+                    GC = c.M("common.GameConfigResponse")()
+                    GC.ParseFromString(cr_gc.data)
+                    jp = {j.type: float(j.amount or 0) for j in GC.jackpots}
+                    self.jackpot_sig.emit(self.acc_id, jp)
+                    await asyncio.to_thread(self.cloud.report_jackpots, jp)
+                    return jp
+            except Exception:
+                pass
+            return None
+
         try:
             LS = await connect_and_login()
             self.login_sig.emit(self.acc_id, {
@@ -293,6 +324,12 @@ class BotWorker(QThread):
                 "balance": LS.balance,
             })
             self.log_sig.emit(self.acc_id, f"已连接账号 {self.username} (UID {LS.user_id})，起始余额 {LS.balance}")
+            cur_jp = await fetch_jackpots()
+            if cur_jp:
+                self.log_sig.emit(
+                    self.acc_id,
+                    f"当前奖池: Grand {cur_jp.get('Grand', 0):,.0f} · Major {cur_jp.get('Major', 0):,.0f}",
+                )
             self.status_sig.emit(self.acc_id, "运行中", "running")
 
             write_log_line("=" * 96)
@@ -318,7 +355,50 @@ class BotWorker(QThread):
                 if self._stop_req:
                     stop_reason = f"已手动停止（共 {i - 1} 手）"
                     break
-                self.status_sig.emit(self.acc_id, f"运行中 {i}/{self.hands}", "running")
+
+                # 奖池狙击状态机：每 25 手或在狙击模式下每 25 秒轮询一次 262151 奖池水位
+                if i > 1 and (i - 1) % 25 == 0:
+                    cur_jp = await fetch_jackpots() or cur_jp
+
+                if self.snipe_enabled:
+                    last_wait_log = 0.0
+                    in_wait = False
+                    while not self._stop_req:
+                        g_val = (cur_jp or {}).get("Grand", 0.0)
+                        m_val = (cur_jp or {}).get("Major", 0.0)
+                        if g_val >= self.snipe_grand and m_val >= self.snipe_major:
+                            if in_wait:
+                                self.log_sig.emit(
+                                    self.acc_id,
+                                    f"🎯 奖池达标 (Grand {g_val:,.0f} / Major {m_val:,.0f})，自动恢复狙击下注！",
+                                )
+                            break
+                        in_wait = True
+                        self.status_sig.emit(self.acc_id, "等待奖池窗口", "paused")
+                        now_t = time.time()
+                        if now_t - last_wait_log >= 120:
+                            self.log_sig.emit(
+                                self.acc_id,
+                                f"💤 等待高奖池: Grand {g_val:,.0f}/{self.snipe_grand:,} · Major {m_val:,.0f}/{self.snipe_major:,}",
+                            )
+                            last_wait_log = now_t
+                        for _ in range(50):
+                            if self._stop_req:
+                                break
+                            await asyncio.sleep(0.5)
+                        if self._stop_req:
+                            break
+                        try:
+                            cur_jp = await fetch_jackpots() or cur_jp
+                        except Exception:
+                            await connect_and_login()
+                            cur_jp = await fetch_jackpots() or cur_jp
+                    if self._stop_req:
+                        stop_reason = f"已手动停止（共 {i - 1} 手）"
+                        break
+
+                run_tag = "🎯 狙击中" if self.snipe_enabled else "运行中"
+                self.status_sig.emit(self.acc_id, f"{run_tag} {i}/{self.hands}", "running")
 
                 t_hand = time.time()
                 cr = None
@@ -865,6 +945,7 @@ class MainWindow(QMainWindow):
         self.cloud = cloud
         self.license_info = cloud.info or {}
         self.daily = self._load_daily_stats()
+        self.latest_jackpots = {}
 
         self.accounts: dict[str, AccountState] = {}
         self.current_acc_id: str | None = None
@@ -875,6 +956,9 @@ class MainWindow(QMainWindow):
             "stop_loss": 5000,
             "use_tp": False,
             "take_profit": 50000,
+            "snipe_enabled": False,
+            "snipe_grand": 4300000,
+            "snipe_major": 1000000,
             "accounts": [],
             "current_acc": "",
         }
@@ -1425,7 +1509,35 @@ class MainWindow(QMainWindow):
         tp_row.addWidget(self.chk_tp); tp_row.addStretch(); tp_row.addWidget(self.sp_tp)
         rkl.addLayout(tp_row)
 
-        btn_save_risk = QPushButton("保存风控")
+        sep_rk = QFrame()
+        sep_rk.setFrameShape(QFrame.Shape.HLine)
+        sep_rk.setStyleSheet("background-color: #F1F5F9; max-height: 1px; border: none;")
+        rkl.addWidget(sep_rk)
+
+        self.chk_snipe = QCheckBox("仅高奖池狙击（低水位休眠）")
+        rkl.addWidget(self.chk_snipe)
+
+        sg_row = QHBoxLayout()
+        sg_lbl = QLabel("Grand ≥"); sg_lbl.setObjectName("MutedSmall")
+        self.sp_snipe_grand = QSpinBox()
+        self.sp_snipe_grand.setRange(0, 100000000)
+        self.sp_snipe_grand.setSingleStep(100000)
+        self.sp_snipe_grand.setFixedSize(110, 30)
+        self.chk_snipe.toggled.connect(self.sp_snipe_grand.setEnabled)
+        sg_row.addWidget(sg_lbl); sg_row.addStretch(); sg_row.addWidget(self.sp_snipe_grand)
+        rkl.addLayout(sg_row)
+
+        sm_row = QHBoxLayout()
+        sm_lbl = QLabel("Major ≥"); sm_lbl.setObjectName("MutedSmall")
+        self.sp_snipe_major = QSpinBox()
+        self.sp_snipe_major.setRange(0, 100000000)
+        self.sp_snipe_major.setSingleStep(50000)
+        self.sp_snipe_major.setFixedSize(110, 30)
+        self.chk_snipe.toggled.connect(self.sp_snipe_major.setEnabled)
+        sm_row.addWidget(sm_lbl); sm_row.addStretch(); sm_row.addWidget(self.sp_snipe_major)
+        rkl.addLayout(sm_row)
+
+        btn_save_risk = QPushButton("保存风控与狙击设置")
         btn_save_risk.setObjectName("BtnOutline")
         btn_save_risk.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_save_risk.clicked.connect(self._on_save_risk)
@@ -1660,6 +1772,9 @@ class MainWindow(QMainWindow):
         self.cfg["stop_loss"] = self.sp_sl.value()
         self.cfg["use_tp"] = self.chk_tp.isChecked()
         self.cfg["take_profit"] = self.sp_tp.value()
+        self.cfg["snipe_enabled"] = self.chk_snipe.isChecked()
+        self.cfg["snipe_grand"] = self.sp_snipe_grand.value()
+        self.cfg["snipe_major"] = self.sp_snipe_major.value()
         self.cfg["current_acc"] = self.current_acc_id or ""
         self.cfg["accounts"] = [
             {"username": a.username, "jwt": a.jwt, "note": a.note}
@@ -1684,6 +1799,11 @@ class MainWindow(QMainWindow):
         self.chk_tp.setChecked(bool(self.cfg.get("use_tp", False)))
         self.sp_tp.setValue(int(self.cfg.get("take_profit", 50000)))
         self.sp_tp.setEnabled(self.chk_tp.isChecked())
+        self.chk_snipe.setChecked(bool(self.cfg.get("snipe_enabled", False)))
+        self.sp_snipe_grand.setValue(int(self.cfg.get("snipe_grand", 4300000)))
+        self.sp_snipe_major.setValue(int(self.cfg.get("snipe_major", 1000000)))
+        self.sp_snipe_grand.setEnabled(self.chk_snipe.isChecked())
+        self.sp_snipe_major.setEnabled(self.chk_snipe.isChecked())
 
         self._refresh_license_ui()
         self._refresh_account_combo()
@@ -1852,6 +1972,12 @@ class MainWindow(QMainWindow):
             sub_parts.append(f"止损≤{self.cfg['stop_loss']}")
         if self.cfg.get("use_tp"):
             sub_parts.append(f"止盈≥{self.cfg['take_profit']}")
+        if self.cfg.get("snipe_enabled"):
+            sub_parts.append(f"🎯 狙击(G≥{self.cfg['snipe_grand']//10000}万/M≥{self.cfg['snipe_major']//10000}万)")
+        if self.latest_jackpots:
+            g = self.latest_jackpots.get("Grand", 0)
+            m = self.latest_jackpots.get("Major", 0)
+            sub_parts.append(f"奖池 G:{g/10000:.1f}万 M:{m/10000:.1f}万")
         self.lbl_acct_sub.setText("  ·  ".join(sub_parts))
 
         bal_s = f"{acc.balance:.0f}" if acc.balance is not None else "—"
@@ -2069,6 +2195,9 @@ class MainWindow(QMainWindow):
         bet = self.sp_bet.value()
         sl = self.sp_sl.value() if self.chk_sl.isChecked() else None
         tp = self.sp_tp.value() if self.chk_tp.isChecked() else None
+        snipe_on = self.chk_snipe.isChecked()
+        snipe_g = self.sp_snipe_grand.value()
+        snipe_m = self.sp_snipe_major.value()
 
         acc.reset_run_data()
         acc.plan_hands = hands
@@ -2076,11 +2205,16 @@ class MainWindow(QMainWindow):
         acc.status_text = "正在连接"
         acc.status_state = "paused"
 
-        w = BotWorker(aid, self.cloud, acc.jwt, acc.username, hands, bet, stop_loss=sl, take_profit=tp)
+        w = BotWorker(
+            aid, self.cloud, acc.jwt, acc.username, hands, bet,
+            stop_loss=sl, take_profit=tp,
+            snipe_enabled=snipe_on, snipe_grand=snipe_g, snipe_major=snipe_m,
+        )
         w.log_sig.connect(self._on_acc_log)
         w.status_sig.connect(self._on_acc_status)
         w.login_sig.connect(self._on_acc_login)
         w.hand_sig.connect(self._on_acc_hand)
+        w.jackpot_sig.connect(self._on_acc_jackpot)
         w.finished_sig.connect(self._on_acc_finished)
         w.finished.connect(self._on_worker_cleanup)
         acc.worker = w
@@ -2199,6 +2333,11 @@ class MainWindow(QMainWindow):
             self.card_bal.set_data(f"{bal:.0f}", f"起始余额 {bal:.0f}")
             self.equity_chart.set_series(acc.equity_points, bal)
         self._refresh_accounts_table()
+
+    def _on_acc_jackpot(self, aid: str, jp: dict):
+        self.latest_jackpots = jp
+        if aid == self.current_acc_id:
+            self._render_current_account_view()
 
     def _on_acc_hand(self, aid: str, d: dict):
         acc = self.accounts.get(aid)
