@@ -29,6 +29,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -43,6 +44,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QStackedWidget,
     QStyledItemDelegate,
@@ -957,8 +959,8 @@ class MainWindow(QMainWindow):
             "use_tp": False,
             "take_profit": 50000,
             "snipe_enabled": False,
-            "snipe_grand": 4300000,
-            "snipe_major": 1000000,
+            "snipe_grand": 2200000,
+            "snipe_major": 450000,
             "accounts": [],
             "current_acc": "",
         }
@@ -1524,12 +1526,34 @@ class MainWindow(QMainWindow):
         self.chk_snipe = QCheckBox("仅高奖池狙击（低水位休眠）")
         rkl.addWidget(self.chk_snipe)
 
+        # 三档预设单选
+        self.snipe_presets = [
+            ("平衡", 2200000, 450000),
+            ("稳健", 2600000, 550000),
+            ("巅峰", 3000000, 700000),
+        ]
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self.snipe_preset_group = QButtonGroup(self)
+        self.snipe_preset_btns = []
+        for idx, (pname, pg, pm) in enumerate(self.snipe_presets):
+            rb = QRadioButton(pname)
+            rb.setToolTip(f"Grand ≥ {pg//10000}万, Major ≥ {pm//10000}万")
+            rb.clicked.connect(lambda _, g=pg, m=pm: self._apply_snipe_preset(g, m))
+            self.snipe_preset_group.addButton(rb, idx)
+            self.snipe_preset_btns.append(rb)
+            preset_row.addWidget(rb)
+        preset_row.addStretch()
+        self.chk_snipe.toggled.connect(lambda c: [b.setEnabled(c) for b in self.snipe_preset_btns])
+        rkl.addLayout(preset_row)
+
         sg_row = QHBoxLayout()
         sg_lbl = QLabel("Grand ≥"); sg_lbl.setObjectName("MutedSmall")
         self.sp_snipe_grand = QSpinBox()
         self.sp_snipe_grand.setRange(0, 100000000)
         self.sp_snipe_grand.setSingleStep(100000)
         self.sp_snipe_grand.setFixedSize(110, 30)
+        self.sp_snipe_grand.valueChanged.connect(self._sync_snipe_preset_selection)
         self.chk_snipe.toggled.connect(self.sp_snipe_grand.setEnabled)
         sg_row.addWidget(sg_lbl); sg_row.addStretch(); sg_row.addWidget(self.sp_snipe_grand)
         rkl.addLayout(sg_row)
@@ -1540,6 +1564,7 @@ class MainWindow(QMainWindow):
         self.sp_snipe_major.setRange(0, 100000000)
         self.sp_snipe_major.setSingleStep(50000)
         self.sp_snipe_major.setFixedSize(110, 30)
+        self.sp_snipe_major.valueChanged.connect(self._sync_snipe_preset_selection)
         self.chk_snipe.toggled.connect(self.sp_snipe_major.setEnabled)
         sm_row.addWidget(sm_lbl); sm_row.addStretch(); sm_row.addWidget(self.sp_snipe_major)
         rkl.addLayout(sm_row)
@@ -1569,7 +1594,7 @@ class MainWindow(QMainWindow):
                 font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", -apple-system, sans-serif;
                 font-size: 13px;
             }
-            QLabel, QCheckBox {
+            QLabel, QCheckBox, QRadioButton {
                 background-color: transparent;
                 color: #18181B;
             }
@@ -1807,10 +1832,13 @@ class MainWindow(QMainWindow):
         self.sp_tp.setValue(int(self.cfg.get("take_profit", 50000)))
         self.sp_tp.setEnabled(self.chk_tp.isChecked())
         self.chk_snipe.setChecked(bool(self.cfg.get("snipe_enabled", False)))
-        self.sp_snipe_grand.setValue(int(self.cfg.get("snipe_grand", 4300000)))
-        self.sp_snipe_major.setValue(int(self.cfg.get("snipe_major", 1000000)))
+        self.sp_snipe_grand.setValue(int(self.cfg.get("snipe_grand", 2200000)))
+        self.sp_snipe_major.setValue(int(self.cfg.get("snipe_major", 450000)))
         self.sp_snipe_grand.setEnabled(self.chk_snipe.isChecked())
         self.sp_snipe_major.setEnabled(self.chk_snipe.isChecked())
+        for rb in self.snipe_preset_btns:
+            rb.setEnabled(self.chk_snipe.isChecked())
+        self._sync_snipe_preset_selection()
         self._sync_snipe_toggle_btn(self.chk_snipe.isChecked())
 
         self._refresh_license_ui()
@@ -2181,6 +2209,28 @@ class MainWindow(QMainWindow):
         self._refresh_account_combo()
         self._refresh_accounts_table()
         self._render_current_account_view()
+
+    def _apply_snipe_preset(self, grand: int, major: int):
+        self.sp_snipe_grand.blockSignals(True)
+        self.sp_snipe_major.blockSignals(True)
+        self.sp_snipe_grand.setValue(grand)
+        self.sp_snipe_major.setValue(major)
+        self.sp_snipe_grand.blockSignals(False)
+        self.sp_snipe_major.blockSignals(False)
+        self._save_config()
+        for acc in self.accounts.values():
+            if acc.worker and acc.worker.isRunning():
+                acc.worker.snipe_grand = grand
+                acc.worker.snipe_major = major
+        self._render_current_account_view()
+
+    def _sync_snipe_preset_selection(self):
+        g = self.sp_snipe_grand.value()
+        m = self.sp_snipe_major.value()
+        self.snipe_preset_group.setExclusive(False)
+        for idx, (_, pg, pm) in enumerate(self.snipe_presets):
+            self.snipe_preset_btns[idx].setChecked(g == pg and m == pm)
+        self.snipe_preset_group.setExclusive(True)
 
     def _sync_snipe_toggle_btn(self, checked: bool):
         self.btn_snipe_toggle.blockSignals(True)
